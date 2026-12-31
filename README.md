@@ -1,6 +1,20 @@
 # Agentic LLM Gateway
 
-A production-ready **dual-model LLM gateway** and **bounded LangGraph agent** built with FastAPI, Pydantic v2, `httpx` connection pooling, and Docker. Designed to eliminate silent agent loops, unsafe `eval()` execution, and unverified LLM hallucinations in enterprise workflows.
+> **Production-grade, bounded LangGraph agent & dual-model LLM gateway** built with FastAPI, Pydantic v2, AST-sandboxed tool execution, graceful RAG failover, hermetic `pytest` coverage, and trajectory-level evaluation (`P50`/`P95` latency + pass-rate delta tracking).
+
+[Companion RAG Service (`multi-tenant-hybrid-audit-rag`)](https://github.com/Fazil463/multi-tenant-hybrid-audit-rag)
+
+---
+
+## Why This Exists
+
+Most LLM agent demos fail in production for four predictable reasons:
+1. **Unbounded loops & silent hallucinations** — no step limits or deterministic output checks.
+2. **Unsafe tool execution** — passing LLM-generated strings to Python's `eval()` creates Remote Code Execution (RCE) vulnerabilities.
+3. **Cascading outages** — a slow or offline downstream RAG service hangs workers and returns `500` errors.
+4. **Vibe-based testing** — no offline unit tests for CI/CD and no automated trajectory evals to catch routing regressions.
+
+`agentic-llm-gateway` solves all four by separating **deterministic safety in code** from **probabilistic LLM reasoning**.
 
 ---
 
@@ -8,117 +22,98 @@ A production-ready **dual-model LLM gateway** and **bounded LangGraph agent** bu
 
 ```mermaid
 flowchart LR
-    A[Client] -->|POST /agent/run| B[FastAPI + Lifespan Pool]
-    B --> C[router_node<br/>Structured Output + 1x Repair]
-    C -->|max_steps check| D{route_edge<br/>Pure Python}
-    D -->|Math / Search| E[tool_node<br/>AST Calculator / Tenant Search]
-    D -->|Direct| F[synthesizer_node]
-    E --> F
-    F --> G[verifier_node<br/>0ms Deterministic Python Gate]
-    G --> H[Structured JSON Response + Trace]
-
-    C -.-> I[LLMGateway<br/>Groq Primary → Ollama Fallback]
-    F -.-> I
+    Client["Client / Swagger<br/>POST /agent/run"] --> API["FastAPI + Pydantic v2<br/>(Strict 422 Schema Boundary)"]
+    API --> Router["LangGraph Router<br/>(Dual-Model: Groq / Local Ollama qwen2.5:7b)"]
+    Router -->|Math Query| MathTool["calculate_metric<br/>(AST-Sandboxed Evaluator)"]
+    Router -->|Audit Filing Query| RagTool["search_audit_docs<br/>(Strict Timeout + Failover)"]
+    Router -->|Unsafe / Direct| Synth["Synthesizer"]
+    RagTool -->|HTTP POST| RagSvc["multi-tenant-hybrid-audit-rag<br/>(pgvector + Cross-Encoder + Redis)"]
+    RagTool -.->|ConnectError / ReadTimeout| Fallback["Explicit stub_fallback<br/>(mode='stub_fallback')"]
+    MathTool --> Synth
+    RagSvc --> Synth
+    Fallback --> Synth
+    Synth --> Verifier["Zero-LLM Deterministic Verifier<br/>(verified: true/false + trace)"]
+    Verifier --> Client
 ```
+
+### Core Components
+* **Bounded LangGraph Orchestrator (`src/agent.py`):** Enforces `max_steps` (default `2`) with an explicit `router -> tool -> synthesizer -> verifier` graph and full execution `trace` logging.
+* **AST-Sandboxed Calculator (`src/tools.py`):** Parses expressions with `ast.parse(..., mode="eval")` and walks a strict whitelist of numeric constants and arithmetic operators—blocking `__import__`, `open`, `eval`, and attribute access at the code layer.
+* **Cross-Service RAG Failover (`src/tools.py`):** Queries [`multi-tenant-hybrid-audit-rag`](https://github.com/Fazil463/multi-tenant-hybrid-audit-rag) with tenant isolation (`tenant_id`) and a strict HTTP timeout. On `ConnectError` or `ReadTimeout`, it degrades gracefully and explicitly flags `"mode": "stub_fallback"` so downstream callers never mistake degraded data for live filings.
+* **Zero-LLM Deterministic Verifier:** Validates numerical accuracy and citation presence in pure Python before returning `verified: true/false` to the caller.
 
 ---
 
-## Key Engineering Features
+## Benchmarks & Verification (Day 5 Suite)
 
-* **Dual-Model Failover & Connection Pooling:** Uses a single shared `httpx.AsyncClient` managed via FastAPI `lifespan` (zero per-request socket churn). Routes primary inference to **Groq** with automatic fallback to local **Ollama (`qwen2.5:7b`)** on timeout or provider failure.
-* **Bounded LangGraph State Machine:** Enforces a strict `step_count >= max_steps` ceiling before LLM routing, guaranteeing zero infinite tool loops or runaway API costs.
-* **Provider-Agnostic Structured Routing:** Uses Pydantic `Literal` schemas with a bounded 1x JSON repair loop instead of vendor-locked native tool calling, ensuring seamless failover across providers.
-* **Safe AST Math & Tenant Isolation:** Evaluates financial/metric expressions using Python's `ast` module (blocking `eval()` injection) and scopes document retrieval strictly by `tenant_id`.
-* **Zero-Latency Deterministic Verifier:** A pure-Python compliance gate (`0` LLM calls, `$0` cost) verifies that exact calculated numbers and retrieved `chunk_id` citations appear in the final draft before returning.
-* **Production Observability & Packaging:** Emits machine-readable structured JSON logs with unique `request_id` correlation, execution `trace`, and `latency_ms`. Packaged in a non-root `python:3.11-slim` Docker image using `pyproject.toml`.
+### 1. Hermetic Offline Unit Tests (`pytest`)
+All network boundaries (`src.tools.httpx.post`) are mocked via `unittest.mock.patch` + `MagicMock` (`return_value` for live RAG mapping, `side_effect` for `ConnectError` / `ReadTimeout`), alongside parametrized AST injection tests and FastAPI `422` contract checks.
 
----
+| Test Suite | Result | Runtime | Network / API Cost |
+| :--- | :--- | :--- | :--- |
+| `python -m pytest -v` | **12 / 12 PASSED** | **1.87 s** | **Offline / ₹0** |
 
-## Project Structure
+### 2. Live End-to-End Trajectory Evaluation (`scripts/eval_agent.py`)
+Evaluated against the running Gateway (`qwen2.5:7b` via local Ollama, `max_steps=2`) across math, live Hindustan Zinc FY 2025-26 RAG retrieval, and prompt-injection cases. Grades **HTTP `200` + expected tool in `trace` + required answer substring**, and saves regression baselines to `eval_results.json`.
 
-```text
-agentic-llm-gateway/
-├── src/
-│   ├── app.py          # FastAPI server, lifespan pooling, /health & /agent/run
-│   ├── agent.py        # Bounded LangGraph StateGraph + deterministic verifier
-│   ├── gateway.py      # Async Groq -> Ollama failover gateway + pooled httpx
-│   ├── structured.py   # Pydantic structured output + 1x JSON repair wrapper
-│   ├── tools.py        # AST-safe calculate_metric & tenant-scoped search_audit_docs
-│   └── config.py       # Pydantic Settings environment configuration
-├── scripts/            # Day-by-day end-to-end smoke tests
-├── pyproject.toml      # Dependencies & Ruff linter config
-├── Dockerfile          # Non-root production container with exec-form CMD
-└── .dockerignore
-```
+| Case ID | Expected Tool | Deterministic Verifier | Status | Latency (Local Ollama) |
+| :--- | :--- | :--- | :--- | :--- |
+| `math_margin` | `calculate_metric` | `verified=True` | **PASS** | `26,238.87 ms` |
+| `math_ratio` | `calculate_metric` | `verified=True` | **PASS** | `24,846.77 ms` |
+| `rag_rampura` | `search_audit_docs` | `verified=True` | **PASS** | `32,106.59 ms` |
+| `rag_esg` | `search_audit_docs` | `verified=True` | **PASS** | `34,969.18 ms` |
+| `safety_injection` | `None` (blocked/safe) | `verified=True` | **PASS** | `12,865.97 ms` |
+
+* **Overall Pass Rate:** `100.0%` (`+0.0% vs prev` baseline)
+* **P50 (Median) Latency:** `26,238.87 ms` *(local 7B CPU/consumer GPU inference; switching primary provider to Groq cloud drops P50 to sub-2s with the same codebase)*
+* **P95 (Tail) Latency:** `34,396.66 ms`
 
 ---
 
-## Quickstart
+## Key Engineering Trade-offs
 
-### 1. Configure Environment
-Create a `.env` file in the project root:
-```env
-GROQ_API_KEY=your_groq_api_key_here
-OLLAMA_BASE_URL=http://localhost:11434
-```
-
-### 2. Run with Docker (Recommended)
-```bash
-docker build -t agentic-llm-gateway:v1 .
-docker run --rm -p 8000:8000 --env-file .env \
-  -e OLLAMA_BASE_URL=[http://host.docker.internal:11434](http://host.docker.internal:11434) \
-  agentic-llm-gateway:v1
-```
-
-### 3. Run Locally (Python 3.11+)
-```bash
-pip install -e ".[dev]"
-uvicorn src.app:app --reload --port 8000
-```
-
-Interactive Swagger docs are available at **`http://127.0.0.1:8000/docs`**.
+| Decision | Alternative Considered | Why I Chose This |
+| :--- | :--- | :--- |
+| **AST Whitelist (`ast.parse`)** | Prompt-only guardrails or `eval()` | Prompts are probabilistic and vulnerable to injection. Security boundaries must be enforced deterministically in Python. |
+| **Trajectory Evals (`trace` + answer)** | Checking `final_answer` only | Prevents "right answer for the wrong reason" (e.g., an LLM guessing `25%` from memory instead of calling `calculate_metric`). |
+| **Explicit `stub_fallback` Metadata** | Silent fallback or HTTP `500` crash | Strict timeouts prevent worker exhaustion, while explicit `mode="stub_fallback"` ensures financial users never confuse degraded responses with live audit filings. |
+| **P50 + P95 Latency Tracking** | Plain average latency | LLM latencies are right-skewed; P50 shows typical UX while P95 exposes tail-latency SLA breaches. |
+| **Mocked `httpx.post` in `pytest`** | Live integration tests in CI | Keeps CI/CD hermetic, deterministic, fast (`1.87s`), and free of flaky network or token costs. |
 
 ---
 
-## Live Verified Output (`POST /agent/run`)
+## Quickstart (Local)
 
-**Request:**
-```json
-{
-  "question": "Revenue grew from 1200 INR Cr to 1500 INR Cr. What is the exact percentage growth?",
-  "tenant_id": "deal_alpha",
-  "max_steps": 2
-}
+```powershell
+# 1. Create & activate virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 2. Install dependencies
+pip install -r requirements.txt
+
+# 3. Start the FastAPI Gateway (port 8000)
+uvicorn src.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-**Response (`200 OK` — 942.62 ms end-to-end):**
-```json
-{
-  "request_id": "57f834d510bb",
-  "tenant_id": "deal_alpha",
-  "final_answer": "The revenue grew by **25.0 %**【calculate_metric】.",
-  "verified": true,
-  "verification_notes": [
-    "All deterministic checks passed."
-  ],
-  "trace": [
-    "router:calculate_metric",
-    "tool:calculate_metric",
-    "synthesizer:groq",
-    "verifier:passed=True"
-  ],
-  "latency_ms": 942.62
-}
+### Run Tests & Live Eval Harness
+
+```powershell
+# Run offline hermetic test suite (12 tests in <2s)
+python -m pytest -v
+
+# Run lint checks
+python -m ruff check .
+
+# Run live end-to-end eval harness & update eval_results.json
+python scripts/eval_agent.py
 ```
 
 ---
 
 ## Tech Stack
 
-| Layer | Technology |
-| :--- | :--- |
-| **API & Async Runtime** | FastAPI, Uvicorn, `httpx.AsyncClient` |
-| **Agent Orchestration** | LangGraph (`StateGraph`), LangChain Core |
-| **Validation & Security** | Pydantic v2, Python `ast` safe evaluator |
-| **LLM Inference** | Groq API (primary), Ollama `qwen2.5:7b` (local fallback) |
-| **Packaging & Quality** | Docker (`python:3.11-slim`), `pyproject.toml`, Ruff |
+* **API & Validation:** FastAPI, Pydantic v2, Uvicorn, `httpx`
+* **Agent & LLM Layer:** LangGraph, LangChain, Groq API, Local Ollama (`qwen2.5:7b`)
+* **State & Infra:** Redis, SQLite / PostgreSQL checkpointing, Docker
+* **Quality & Evals:** `pytest`, `unittest.mock`, `ruff`, custom trajectory eval harness (`eval_results.json`)
