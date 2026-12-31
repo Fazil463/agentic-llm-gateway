@@ -160,7 +160,8 @@ def build_agent_graph(gateway: LLMGateway):
                 expected_int = expected.removesuffix(".0")
                 if expected not in draft and expected_int not in draft:
                     verified = False
-                    notes.append(f"Missing exact calculated value: {expected} {out['unit']}".strip())
+                    msg = f"Missing exact calculated value: {expected} {out['unit']}".strip()
+                    notes.append(msg)
 
             elif tool_name == "search_audit_docs":
                 chunks = out.get("chunks", [])
