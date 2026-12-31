@@ -92,7 +92,7 @@ def build_agent_graph(gateway: LLMGateway):
         else:
             output = search_audit_docs.invoke(
                 {
-                    "query": decision.get("query") or state["question"],
+                    "query": state["question"],
                     "tenant_id": state["tenant_id"],
                     "top_k": 3,
                 }
@@ -112,8 +112,10 @@ def build_agent_graph(gateway: LLMGateway):
                 ChatMessage(
                     role="system",
                     content=(
-                        "Answer concisely using ONLY the provided tool results. "
-                        "If chunks are present, cite the exact chunk_id in brackets. "
+                        "Answer the question concisely in 1-3 complete sentences using ONLY "
+                        "the provided tool results (use rag_answer and chunk text). "
+                        "Always include the actual facts, and cite the exact chunk_id in brackets "
+                        "at the end. Never reply with only a bracketed ID. "
                         "If a calculation result is present, include the exact number."
                     ),
                 ),

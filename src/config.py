@@ -12,11 +12,16 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+     
     )
 
     # App
     app_env: Literal["development", "staging", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    
+    #External RAG Service (Project #1)
+    rag_base_url: str = "http://localhost:8001"
+    rag_timeout_s: float = 90.0
 
     # Groq (primary cloud provider)
     groq_api_key: SecretStr | None = None
