@@ -38,9 +38,12 @@ async def main() -> None:
         result, repair_used = await generate_structured(
             gateway=gateway,
             messages=[
-                ChatMessage(
+              ChatMessage(
                     role="user",
-                    content="Revenue grew from 1200 INR Cr to 1500 INR Cr (25% growth). Extract the growth percentage.",
+                    content=(
+                        "Revenue grew from 1200 INR Cr to 1500 INR Cr (25% growth). "
+                        "Extract the growth percentage."
+                    ),
                 )
             ],
             schema=AuditSummary,
