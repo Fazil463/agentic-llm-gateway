@@ -43,7 +43,7 @@ class AgentState(TypedDict):
 
 
 def build_agent_graph(gateway: LLMGateway):
-    """Compile a bounded LangGraph agent with router, tool node, synthesizer, and verifier."""
+    """Compile a bounded LangGraph agent with router, tool, synthesizer, and verifier nodes."""
 
     async def router_node(state: AgentState) -> dict[str, Any]:
         if state["step_count"] >= state["max_steps"]:
@@ -107,6 +107,17 @@ def build_agent_graph(gateway: LLMGateway):
 
     async def synthesizer_node(state: AgentState) -> dict[str, Any]:
         context_json = json.dumps(state["tool_results"], indent=2)
+        user_content = f"Question: {state['question']}\n\nTool Results:\n{context_json}"
+
+        # If looping back from a failed verification, inject exact error feedback
+        if not state.get("verified", True) and state.get("verification_notes"):
+            errors = "; ".join(state["verification_notes"])
+            user_content += (
+                f"\n\nPrevious draft failed verification: {errors}\n"
+                f"Previous draft: {state.get('draft_answer', '')}\n"
+                "Fix these exact issues in your revised answer."
+            )
+
         req = LLMRequest(
             messages=[
                 ChatMessage(
@@ -119,10 +130,7 @@ def build_agent_graph(gateway: LLMGateway):
                         "If a calculation result is present, include the exact number."
                     ),
                 ),
-                ChatMessage(
-                    role="user",
-                    content=f"Question: {state['question']}\n\nTool Results:\n{context_json}",
-                ),
+                ChatMessage(role="user", content=user_content),
             ],
             temperature=0.0,
             max_tokens=300,
@@ -139,6 +147,10 @@ def build_agent_graph(gateway: LLMGateway):
         notes: list[str] = []
         verified = True
 
+        if not draft or "[rag_live_answer]" in draft:
+            verified = False
+            notes.append("Draft is empty or contains unresolved [rag_live_answer] placeholder.")
+
         for item in state["tool_results"]:
             tool_name = item["tool"]
             out = item["output"]
@@ -148,8 +160,7 @@ def build_agent_graph(gateway: LLMGateway):
                 expected_int = expected.removesuffix(".0")
                 if expected not in draft and expected_int not in draft:
                     verified = False
-                    notes.append(f"Missing exact calculated value: {expected}")
-                    draft = f"{draft}\n[Verified Calculation: {expected} {out['unit']}]".strip()
+                    notes.append(f"Missing exact calculated value: {expected} {out['unit']}".strip())
 
             elif tool_name == "search_audit_docs":
                 chunks = out.get("chunks", [])
@@ -157,17 +168,31 @@ def build_agent_graph(gateway: LLMGateway):
                 if chunk_ids and not any(cid in draft for cid in chunk_ids):
                     verified = False
                     notes.append(f"Missing citation from {chunk_ids}")
-                    draft = f"{draft}\n[Verified Source: {chunk_ids[0]}]".strip()
 
         if verified:
             notes.append("All deterministic checks passed.")
+            return {
+                "final_answer": draft,
+                "verified": True,
+                "verification_notes": notes,
+                "trace": [*state["trace"], "verifier:passed=True"],
+            }
 
+        next_step = state["step_count"] + 1
         return {
+            "step_count": next_step,
             "final_answer": draft,
-            "verified": verified,
+            "verified": False,
             "verification_notes": notes,
-            "trace": [*state["trace"], f"verifier:passed={verified}"],
+            "trace": [*state["trace"], f"verifier:passed=False(step={next_step})"],
         }
+
+    def verifier_edge(state: AgentState) -> Literal["synthesizer_node", "__end__"]:
+        if state["verified"]:
+            return END
+        if state["step_count"] >= state["max_steps"]:
+            return END
+        return "synthesizer_node"
 
     graph = StateGraph(AgentState)
     graph.add_node("router_node", router_node)
@@ -179,6 +204,10 @@ def build_agent_graph(gateway: LLMGateway):
     graph.add_conditional_edges("router_node", route_edge)
     graph.add_edge("tool_node", "synthesizer_node")
     graph.add_edge("synthesizer_node", "verifier_node")
-    graph.add_edge("verifier_node", END)
+    graph.add_conditional_edges(
+        "verifier_node",
+        verifier_edge,
+        {"synthesizer_node": "synthesizer_node", END: END},
+    )
 
     return graph.compile()
