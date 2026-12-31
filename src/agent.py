@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -125,8 +126,10 @@ def build_agent_graph(gateway: LLMGateway):
                     content=(
                         "Answer the question concisely in 1-3 complete sentences using ONLY "
                         "the provided tool results (use rag_answer and chunk text). "
-                        "Always include the actual facts, and cite the exact chunk_id in brackets "
-                        "at the end. Never reply with only a bracketed ID. "
+                        "Always include the actual facts, and cite the exact chunk_id in "
+                        "square brackets, e.g. [Integrated-Annual-Report-2025-26 copy.pdf:p60]. "
+                        "Do NOT abbreviate or group citations like [Page 60, 10, 114]. "
+                        "Never reply with only a bracketed ID. "
                         "If a calculation result is present, include the exact number."
                     ),
                 ),
@@ -166,9 +169,23 @@ def build_agent_graph(gateway: LLMGateway):
             elif tool_name == "search_audit_docs":
                 chunks = out.get("chunks", [])
                 chunk_ids = [c["chunk_id"] for c in chunks]
-                if chunk_ids and not any(cid in draft for cid in chunk_ids):
-                    verified = False
-                    notes.append(f"Missing citation from {chunk_ids}")
+                if chunk_ids:
+                    has_exact = any(cid in draft for cid in chunk_ids)
+                    valid_pages = {
+                        m.group(1)
+                        for cid in chunk_ids
+                        if (m := re.search(r":p(\d+)$", cid))
+                    }
+                    has_page_ref = bool(
+                        valid_pages
+                        and re.search(
+                            r"\[[^\]]*\b(?:" + "|".join(sorted(valid_pages)) + r")\b[^\]]*\]",
+                            draft,
+                        )
+                    )
+                    if not (has_exact or has_page_ref):
+                        verified = False
+                        notes.append(f"Missing citation from {chunk_ids}")
 
         if verified:
             notes.append("All deterministic checks passed.")

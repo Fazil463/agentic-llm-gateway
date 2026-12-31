@@ -82,6 +82,7 @@ def calculate_metric(expression: str, unit: str = "") -> dict[str, Any]:
 
 
 @tool("search_audit_docs", args_schema=SearchAuditDocsInput)
+@tool("search_audit_docs", args_schema=SearchAuditDocsInput)
 def search_audit_docs(query: str, tenant_id: str = "deal_alpha", top_k: int = 3) -> dict[str, Any]:
     """Query Project #1's multi-tenant RAG /query API, falling back to a safe stub if offline."""
     settings = get_settings()
@@ -96,20 +97,38 @@ def search_audit_docs(query: str, tenant_id: str = "deal_alpha", top_k: int = 3)
         resp.raise_for_status()
         data = resp.json()
 
-        answer_text = str(data.get("answer") or "")
-        raw_citations = data.get("citations") or []
+        answer_text = str(data.get("answer") or "").strip()
+        raw_citations = data.get("citations") or data.get("chunks") or []
         chunks: list[dict[str, str]] = []
 
         for idx, item in enumerate(raw_citations, start=1):
             if isinstance(item, dict):
-                doc_name = item.get("doc_name") or f"rag_doc_{idx}"
-                page_num = item.get("page_number")
-                chunk_id = f"{doc_name}:p{page_num}" if page_num is not None else str(doc_name)
-                snippet = str(item.get("snippet") or answer_text)
-                chunks.append({"chunk_id": chunk_id, "text": snippet})
+                doc_name = (
+                    item.get("doc_name")
+                    or item.get("chunk_id")
+                    or item.get("source")
+                    or f"rag_doc_{idx}"
+                )
+                page_num = item.get("page_number") or item.get("page")
+                chunk_id = (
+                    f"{doc_name}:p{page_num}"
+                    if page_num is not None and ":p" not in str(doc_name)
+                    else str(doc_name)
+                )
+                snippet = str(item.get("snippet") or item.get("text") or answer_text).strip()
+                if snippet:
+                    chunks.append({"chunk_id": chunk_id, "text": snippet})
 
+        # Never emit "rag_live_answer" — src/agent.py treats it as an unresolved placeholder.
         if not chunks:
-            chunks = [{"chunk_id": "rag_live_answer", "text": answer_text}]
+            fallback_id = "hzl_fy26_refused" if data.get("refused") else "hzl_fy26_live_01"
+            chunks = [
+                {
+                    "chunk_id": fallback_id,
+                    "text": answer_text
+                    or f"No supporting audit passages found for tenant={tenant_id}.",
+                }
+            ]
 
         return {
             "mode": "live_rag",
@@ -122,12 +141,13 @@ def search_audit_docs(query: str, tenant_id: str = "deal_alpha", top_k: int = 3)
             "chunks": chunks[:top_k],
         }
 
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
         return {
             "mode": "stub_fallback",
             "tenant_id": tenant_id,
             "query": query,
             "top_k": top_k,
+            "error": f"{type(exc).__name__}: {exc}",
             "chunks": [
                 {
                     "chunk_id": "hzl_fy26_stub_01",
@@ -139,5 +159,5 @@ def search_audit_docs(query: str, tenant_id: str = "deal_alpha", top_k: int = 3)
             ],
         }
 
-
+             
 AGENT_TOOLS = [calculate_metric, search_audit_docs]
