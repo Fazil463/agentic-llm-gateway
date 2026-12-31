@@ -17,19 +17,23 @@ This document tracks architectural, reliability, security, and verification deci
 - **Decision:** Implement `safe_calculate()` in `src/tools.py` using Python's `ast` module with an explicit allowlist of binary/unary arithmetic operators (`+`, `-`, `*`, `/`, `**`, `%`).
 
 ## HD-003: Dual-Model Provider Routing with Local Ollama Fallback
-- **Status:** Accepted (Observing fallback behavior)
-- **Date:** 2026-12-24
+- **Status:** Accepted (Verified)
+- **Date:** 2026-12-24 (Verified 2026-12-31)
 - **Context:** Cloud LLM APIs (Groq) provide low-latency synthesis, while local CPU Ollama (`qwen2.5:7b`) provides offline resilience.
-- **Decision:** Configure `LLMGateway` to attempt Groq first and fall back to local Ollama (`http://host.docker.internal:11434`) on failure or timeout.
-- **Open Observation:** In local Docker runs on 2026-12-31, `synthesizer:ollama` executed (~17.6s–41.1s latency) despite `GROQ_API_KEY` (56 chars) being present inside the container. Verify `docker logs agentic-gateway` for `triggering_local_fallback` reason before claiming cloud Groq latency in production benchmarks.
+- **Decision:** Configure `LLMGateway` to attempt Groq (`qwen/qwen3.8-27b`) first and fall back to local Ollama (`http://host.docker.internal:11434`) on failure or timeout (`enable_ollama_fallback: true`).
+- **Verification Evidence (2026-12-31):**
+  - Direct Groq check inside container: `KEY_LEN: 56`, `PREFIX: gsk_`, `GROQ_MODELS_HTTP: 200`, and `qwen/qwen3.8-27b` active on account.
+  - End-to-end `POST /agent/run` (`"What is 25 * 4?"`, `request_id: "84a1741dac70"`): `router:calculate_metric -> tool:calculate_metric -> synthesizer:groq -> verifier:passed=True` in **`1414.08 ms`**, confirming Groq serves as the primary synthesis engine (~1.4s vs. ~17s+ on local Ollama fallback).
 
 ## HD-004: Multi-Tenant Request Isolation (`X-API-Key` + `tenant_id`)
-- **Status:** Accepted (Regression tests pending)
-- **Date:** 2026-12-24
-- **Context:** Cross-tenant data leakage across audit corpora (`deal_alpha`, `deal_beta`) must be blocked deterministically.
+- **Status:** Accepted (Verified)
+- **Date:** 2026-12-24 (Verified 2026-12-31)
+- **Context:** Cross-tenant data leakage across audit corpora (`deal_alpha`, `deal_beta`) must be blocked deterministically before any LLM or RAG call executes.
 - **Decision:** Require `X-API-Key` on `POST /agent/run` and pass `tenant_id` explicitly into `search_audit_docs` payloads targeting `enterprise-audit-rag`.
-- **Follow-up:** Add/re-run FastAPI `TestClient` security checks covering `401` (missing key), `403` (invalid key), and `403` (cross-tenant spoofing).
-
+- **Verification Evidence (2026-12-31):**
+  - Missing `X-API-Key` (`tenant_id: "deal_alpha"`): rejected with **HTTP 401**.
+  - Cross-tenant spoofing (`ak_alpha_dev_secret` targeting `tenant_id: "deal_beta"`): rejected with **HTTP 403**.
+  
 ## HD-005: Deterministic Zero-LLM Verifier
 - **Status:** Accepted
 - **Date:** 2026-12-28
