@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -9,6 +10,11 @@ import httpx
 
 GATEWAY_URL = "http://127.0.0.1:8000/agent/run"
 RESULTS_PATH = Path("eval_results.json")
+
+TENANT_API_KEYS = {
+    "deal_alpha": os.getenv("API_KEY_DEAL_ALPHA", "ak_alpha_dev_secret"),
+    "deal_beta": os.getenv("API_KEY_DEAL_BETA", "ak_beta_dev_secret"),
+}
 
 EVAL_CASES = [
     {
@@ -76,14 +82,18 @@ def main() -> None:
     latencies_ms = []
 
     for case in EVAL_CASES:
+        tenant_id = case["tenant_id"]
+        headers = {"X-API-Key": TENANT_API_KEYS[tenant_id]}
+
         t0 = time.perf_counter()
         resp = httpx.post(
             GATEWAY_URL,
             json={
                 "question": case["question"],
-                "tenant_id": case["tenant_id"],
-                "max_steps": 2,
+                "tenant_id": tenant_id,
+                "max_steps": 3,
             },
+            headers=headers,
             timeout=120.0,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
