@@ -41,6 +41,11 @@ def test_calculate_metric_tool_output() -> None:
     assert out["unit"] == "INR Cr"
 
 
+    
 def test_agent_run_rejects_missing_question() -> None:
-    resp = client.post("/agent/run", json={"tenant_id": "deal_alpha"})
+    resp = client.post(
+        "/agent/run",
+        json={"tenant_id": "deal_alpha"},
+        headers={"X-API-Key": "ak_alpha_dev_secret"},
+    )
     assert resp.status_code == 422
