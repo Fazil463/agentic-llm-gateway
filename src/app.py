@@ -7,20 +7,21 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from src.agent import build_agent_graph
 from src.config import get_settings
 from src.gateway import LLMGateway, build_http_client
+from src.security import verify_tenant_api_key
 
 logger = logging.getLogger("agentic_llm_gateway")
 
 
 class AgentQueryRequest(BaseModel):
     question: str = Field(..., min_length=3, description="User question for the bounded agent.")
-    tenant_id: str = Field(default="deal_alpha", description="Tenant isolation ID.")
-    max_steps: int = Field(default=2, ge=1, le=5, description="Hard ceiling on tool steps.")
+    tenant_id: str | None = Field(default=None, description="Optional tenant isolation ID.")
+    max_steps: int = Field(default=3, ge=1, le=5, description="Hard ceiling on tool steps.")
 
 
 class AgentQueryResponse(BaseModel):
@@ -60,7 +61,17 @@ async def health() -> dict[str, str]:
 
 
 @app.post("/agent/run", response_model=AgentQueryResponse)
-async def run_agent(payload: AgentQueryRequest, request: Request) -> AgentQueryResponse:
+async def run_agent(
+    payload: AgentQueryRequest,
+    request: Request,
+    auth_tenant_id: str = Depends(verify_tenant_api_key),
+) -> AgentQueryResponse:
+    if payload.tenant_id and payload.tenant_id != auth_tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API key is not authorized for the requested tenant_id.",
+        )
+
     request_id = uuid.uuid4().hex[:12]
     started = time.perf_counter()
     agent = request.app.state.agent
@@ -69,7 +80,7 @@ async def run_agent(payload: AgentQueryRequest, request: Request) -> AgentQueryR
         result: dict[str, Any] = await agent.ainvoke(
             {
                 "question": payload.question,
-                "tenant_id": payload.tenant_id,
+                "tenant_id": auth_tenant_id,
                 "step_count": 0,
                 "max_steps": payload.max_steps,
                 "decision": {},
@@ -87,7 +98,7 @@ async def run_agent(payload: AgentQueryRequest, request: Request) -> AgentQueryR
                 {
                     "event": "agent_run_failed",
                     "request_id": request_id,
-                    "tenant_id": payload.tenant_id,
+                    "tenant_id": auth_tenant_id,
                     "error": str(exc),
                 }
             )
@@ -100,7 +111,7 @@ async def run_agent(payload: AgentQueryRequest, request: Request) -> AgentQueryR
             {
                 "event": "agent_run_completed",
                 "request_id": request_id,
-                "tenant_id": payload.tenant_id,
+                "tenant_id": auth_tenant_id,
                 "verified": result["verified"],
                 "latency_ms": latency_ms,
                 "trace": result["trace"],
@@ -110,7 +121,7 @@ async def run_agent(payload: AgentQueryRequest, request: Request) -> AgentQueryR
 
     return AgentQueryResponse(
         request_id=request_id,
-        tenant_id=payload.tenant_id,
+        tenant_id=auth_tenant_id,
         final_answer=result["final_answer"],
         verified=result["verified"],
         verification_notes=result["verification_notes"],

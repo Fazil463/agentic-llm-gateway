@@ -10,6 +10,7 @@ import httpx
 from src.config import Settings
 from src.providers import GroqProvider, LLMProvider, OllamaProvider, ProviderError
 from src.schemas import LLMRequest, LLMResponse, ProviderHealth
+from src.security import redact_pii
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -89,6 +90,16 @@ class LLMGateway:
     def _log(self, level: int, message: str, **fields: Any) -> None:
         self._logger.log(level, message, extra={"structured": fields})
 
+    def _redact_request_for_cloud(self, request: LLMRequest) -> tuple[LLMRequest, int]:
+        """Return an immutable copy of request with PII scrubbed from all message contents."""
+        total_hits = 0
+        sanitized_messages = []
+        for msg in request.messages:
+            cleaned, hits = redact_pii(msg.content)
+            total_hits += hits
+            sanitized_messages.append(msg.model_copy(update={"content": cleaned}))
+        return request.model_copy(update={"messages": sanitized_messages}), total_hits
+
     async def _call_with_retry(
         self, provider: LLMProvider, request: LLMRequest
     ) -> tuple[LLMResponse, int]:
@@ -125,7 +136,7 @@ class LLMGateway:
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         async with self._semaphore:
-            # Privacy / local-only override (used in Phase C for sensitive inputs)
+            # Privacy / local-only override (no cloud egress, so no redaction needed)
             if request.local_only:
                 if self._fallback is None:
                     raise ProviderError(
@@ -148,8 +159,18 @@ class LLMGateway:
                 )
                 return response
 
+            cloud_request, pii_hits = self._redact_request_for_cloud(request)
+            if pii_hits > 0:
+                self._log(
+                    logging.INFO,
+                    "cloud_pii_redacted",
+                    request_id=request.request_id,
+                    provider=self._primary.provider_name,
+                    pii_redacted_count=pii_hits,
+                )
+
             try:
-                response, _ = await self._call_with_retry(self._primary, request)
+                response, _ = await self._call_with_retry(self._primary, cloud_request)
                 self._log(
                     logging.INFO,
                     "llm_call_succeeded",
@@ -159,6 +180,7 @@ class LLMGateway:
                     latency_ms=response.latency_ms,
                     attempts=response.attempts,
                     fallback_used=False,
+                    pii_redacted_count=pii_hits,
                 )
                 return response
             except ProviderError as primary_err:
