@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: agentic-llm-gateway
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: qwen/qwen3.8-27b
+      - key: ENABLE_OLLAMA_FALLBACK
+        value: "false"
+      - key: RAG_BASE_URL
+        sync: false
+      - key: RAG_TIMEOUT_S
+        value: "20"
+      - key: TENANT_API_KEYS
+        sync: false
