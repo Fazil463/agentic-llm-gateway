@@ -9,17 +9,21 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
-      - key: PORT
-        value: "10000"
-      - key: GROQ_API_KEY
-        sync: false
-      - key: GROQ_MODEL
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: GROQ_TEXT_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_VISION_MODEL
         value: qwen/qwen3.8-27b
       - key: ENABLE_OLLAMA_FALLBACK
         value: "false"
+      - key: GROQ_API_KEY
+        sync: false
       - key: RAG_BASE_URL
         sync: false
-      - key: RAG_TIMEOUT_S
-        value: "20"
-      - key: TENANT_API_KEYS
+      - key: API_KEY_DEAL_ALPHA
+        sync: false
+      - key: API_KEY_DEAL_BETA
         sync: false
